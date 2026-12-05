@@ -37,6 +37,14 @@
             "types": "./src/ext/skills/index.ts",
             "import": "./src/ext/skills/index.ts"
         },
+        "./ext/knowledge": {
+            "types": "./src/ext/knowledge/index.ts",
+            "import": "./src/ext/knowledge/index.ts"
+        },
+        "./ext/knowledge/node": {
+            "types": "./src/ext/knowledge/node/index.ts",
+            "import": "./src/ext/knowledge/node/index.ts"
+        },
         "./validators/ajv": {
             "types": "./src/validators/ajvProvider.ts",
             "import": "./src/validators/ajvProvider.ts"
