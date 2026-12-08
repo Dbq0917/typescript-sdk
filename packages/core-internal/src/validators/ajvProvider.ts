@@ -8,12 +8,22 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import _addFormats from 'ajv-formats';
 
 import { declaredDialect } from './dialects';
+import type { CachedSchemaValidator } from './schemaValidatorCache';
+import {
+    canonicalSchemaKey,
+    estimateSchemaValidatorBytes,
+    rawSchemaKey,
+    schemaFromCanonicalKey,
+    schemaMatchesCanonical,
+    SchemaValidatorCache
+} from './schemaValidatorCache';
 import type { JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, JsonSchemaValidatorResult } from './types';
 
 /** Structural subset of the AJV interface used by {@link AjvJsonSchemaValidator}. */
 interface AjvLike {
     compile: (schema: unknown) => AjvValidateFunction;
     getSchema: (keyRef: string) => AjvValidateFunction | undefined;
+    removeSchema?: (schemaOrRef: string | object) => unknown;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     errorsText: (errors?: any) => string;
 }
@@ -22,6 +32,17 @@ interface AjvValidateFunction {
     (input: unknown): boolean;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     errors?: any;
+}
+
+/** Drop a compiled schema from the engine's own object/id cache as well as ours. */
+function deleteEngineSchema(entry: CachedSchemaValidator): void {
+    const engine = entry.engine as AjvLike;
+    if (engine.removeSchema === undefined) return;
+    try {
+        engine.removeSchema(entry.id ?? entry.canonicalSchema);
+    } catch {
+        // Engine-level cache cleanup must never break validation.
+    }
 }
 
 /** `ajv-formats` default export, normalised through the CJS/ESM interop wrapper. */
@@ -83,6 +104,8 @@ export class AjvJsonSchemaValidator implements jsonSchemaValidator {
     private _ajv2019: AjvLike | undefined;
     /** True iff the constructor received a caller-supplied engine; the `$schema` dispatch is skipped. */
     private readonly _userAjv: boolean;
+    /** Content-keyed LRU shared across every dialect engine this provider owns. */
+    private readonly _validatorCache = new SchemaValidatorCache();
 
     /**
      * @param ajv - Optional pre-configured AJV-compatible instance. When supplied, this instance is
@@ -130,11 +153,85 @@ export class AjvJsonSchemaValidator implements jsonSchemaValidator {
 
     getValidator<T>(schema: JsonSchemaType): JsonSchemaValidator<T> {
         const engine = this._engineFor(schema);
-        const ajvValidator =
-            '$id' in schema && typeof schema.$id === 'string'
-                ? (engine.getSchema(schema.$id) ?? engine.compile(schema))
-                : engine.compile(schema);
+        const evictedOnConflict: CachedSchemaValidator[] = [];
+        const rawKey = rawSchemaKey(schema);
 
+        if (rawKey !== undefined) {
+            const rawHit = this._validatorCache.findByRaw<T>(rawKey);
+            if (rawHit !== undefined) {
+                return rawHit.validator;
+            }
+        }
+
+        // Same object as a previous call: verify content before trusting the identity memo, so
+        // an in-place mutation still compiles the new structure.
+        const memoKey = this._validatorCache.identityKeyFor(schema);
+        if (memoKey !== undefined) {
+            const memoEntry = this._validatorCache.peek<T>(memoKey);
+            if (memoEntry !== undefined) {
+                if (schemaMatchesCanonical(schema, memoEntry.canonicalSchema)) {
+                    this._validatorCache.get<T>(memoKey);
+                    return memoEntry.validator;
+                }
+                const old = this._validatorCache.delete(memoKey);
+                if (old !== undefined) evictedOnConflict.push(old);
+            }
+        }
+
+        const key = canonicalSchemaKey(schema);
+        if (key === undefined) {
+            for (const old of evictedOnConflict) {
+                deleteEngineSchema(old);
+            }
+            return this._wrapValidator<T>(engine, this._compile(engine, schema));
+        }
+
+        const hit = this._validatorCache.get<T>(key);
+        if (hit !== undefined) {
+            this._validatorCache.rememberIdentity(schema, key);
+            this._validatorCache.rememberRaw(rawKey, key);
+            for (const old of evictedOnConflict) {
+                deleteEngineSchema(old);
+            }
+            return hit.validator;
+        }
+
+        const id = '$id' in schema && typeof schema.$id === 'string' ? schema.$id : undefined;
+        if (id !== undefined) {
+            const oldKey = this._validatorCache.keyForId(id);
+            if (oldKey !== undefined && oldKey !== key) {
+                const old = this._validatorCache.delete(oldKey);
+                if (old !== undefined) evictedOnConflict.push(old);
+            }
+        }
+        for (const old of evictedOnConflict) {
+            deleteEngineSchema(old);
+        }
+
+        const canonicalSchema = schemaFromCanonicalKey(key);
+        const ajvValidator = this._compile(engine, canonicalSchema, id);
+        const validator = this._wrapValidator<T>(engine, ajvValidator);
+        const entry: CachedSchemaValidator = {
+            key,
+            bytes: estimateSchemaValidatorBytes(key),
+            validator: validator as JsonSchemaValidator<unknown>,
+            canonicalSchema,
+            id,
+            engine
+        };
+        for (const evicted of this._validatorCache.set(entry, rawKey)) {
+            deleteEngineSchema(evicted);
+        }
+        this._validatorCache.rememberIdentity(schema, key);
+        return validator;
+    }
+
+    /** Compile through the provider's existing `$id` reuse path. */
+    private _compile(engine: AjvLike, schema: JsonSchemaType, id?: string): AjvValidateFunction {
+        return id === undefined ? engine.compile(schema) : (engine.getSchema(id) ?? engine.compile(schema));
+    }
+
+    private _wrapValidator<T>(engine: AjvLike, ajvValidator: AjvValidateFunction): JsonSchemaValidator<T> {
         return (input: unknown): JsonSchemaValidatorResult<T> => {
             const valid = ajvValidator(input);
 

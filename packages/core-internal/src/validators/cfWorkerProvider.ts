@@ -11,6 +11,15 @@
 import { Validator } from '@cfworker/json-schema';
 
 import { declaredDialect } from './dialects';
+import type { CachedSchemaValidator } from './schemaValidatorCache';
+import {
+    canonicalSchemaKey,
+    estimateSchemaValidatorBytes,
+    rawSchemaKey,
+    schemaFromCanonicalKey,
+    schemaMatchesCanonical,
+    SchemaValidatorCache
+} from './schemaValidatorCache';
 import type { JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, JsonSchemaValidatorResult } from './types';
 
 /**
@@ -52,6 +61,8 @@ export class CfWorkerJsonSchemaValidator implements jsonSchemaValidator {
     private readonly shortcircuit: boolean;
     /** Caller-supplied draft; when set, the `$schema` check is skipped (caller owns dialect). */
     private readonly draft?: CfWorkerSchemaDraft;
+    /** Content-keyed LRU: identical schemas reuse one compiled `Validator`. */
+    private readonly _validatorCache = new SchemaValidatorCache();
 
     /**
      * Create a validator
@@ -80,18 +91,53 @@ export class CfWorkerJsonSchemaValidator implements jsonSchemaValidator {
     /**
      * Create a validator for the given JSON Schema
      *
-     * Unlike AJV, this validator is not cached internally
+     * Identical schema content reuses one compiled validator; object-key order does not affect
+     * identity, and the cache is bounded by entry count and estimated bytes.
      *
      * @param schema - Standard JSON Schema object
      * @returns A validator function that validates input data
      */
     getValidator<T>(schema: JsonSchemaType): JsonSchemaValidator<T> {
         const draft = this.draft ?? this._draftFor(schema);
-        // Cast to the cfworker Schema type - our JsonSchemaType is structurally compatible
-        const validator = new Validator(schema as ConstructorParameters<typeof Validator>[0], draft, this.shortcircuit);
+        const rawKey = rawSchemaKey(schema);
 
-        return (input: unknown): JsonSchemaValidatorResult<T> => {
-            const result = validator.validate(input);
+        if (rawKey !== undefined) {
+            const rawHit = this._validatorCache.findByRaw<T>(rawKey);
+            if (rawHit !== undefined) {
+                return rawHit.validator;
+            }
+        }
+
+        // Same object as a previous call: verify content before trusting the identity memo, so
+        // an in-place mutation still compiles the new structure.
+        const memoKey = this._validatorCache.identityKeyFor(schema);
+        if (memoKey !== undefined) {
+            const memoEntry = this._validatorCache.peek<T>(memoKey);
+            if (memoEntry !== undefined) {
+                if (schemaMatchesCanonical(schema, memoEntry.canonicalSchema)) {
+                    this._validatorCache.get<T>(memoKey);
+                    return memoEntry.validator;
+                }
+                this._validatorCache.delete(memoKey);
+            }
+        }
+
+        const key = canonicalSchemaKey(schema);
+        if (key !== undefined) {
+            const hit = this._validatorCache.get<T>(key);
+            if (hit !== undefined) {
+                this._validatorCache.rememberIdentity(schema, key);
+                this._validatorCache.rememberRaw(rawKey, key);
+                return hit.validator;
+            }
+        }
+
+        // Cast to the cfworker Schema type - our JsonSchemaType is structurally compatible
+        const compiledSchema = key === undefined ? schema : schemaFromCanonicalKey(key);
+        const compiled = new Validator(compiledSchema as ConstructorParameters<typeof Validator>[0], draft, this.shortcircuit);
+
+        const validator = (input: unknown): JsonSchemaValidatorResult<T> => {
+            const result = compiled.validate(input);
 
             return result.valid
                 ? {
@@ -105,5 +151,19 @@ export class CfWorkerJsonSchemaValidator implements jsonSchemaValidator {
                       errorMessage: result.errors.map(err => `${err.instanceLocation}: ${err.error}`).join('; ')
                   };
         };
+
+        if (key !== undefined) {
+            const entry: CachedSchemaValidator = {
+                key,
+                bytes: estimateSchemaValidatorBytes(key),
+                validator: validator as JsonSchemaValidator<unknown>,
+                canonicalSchema: compiledSchema,
+                id: undefined,
+                engine: undefined
+            };
+            this._validatorCache.set(entry, rawKey);
+            this._validatorCache.rememberIdentity(schema, key);
+        }
+        return validator;
     }
 }
