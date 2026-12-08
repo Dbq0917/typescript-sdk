@@ -59,7 +59,8 @@ import {
     SdkErrorCode
 } from '@modelcontextprotocol/core-internal';
 
-import { armSseKeepAlive, DEFAULT_SSE_KEEP_ALIVE_MS } from './sseKeepAlive';
+import type { SseKeepAlive } from './sseKeepAlive';
+import { armSseKeepAlive, DEFAULT_SSE_KEEP_ALIVE_MS, disarmSseKeepAlive } from './sseKeepAlive';
 
 /**
  * How the transport shapes its HTTP response for a request:
@@ -112,7 +113,7 @@ interface SseSink {
     controller: ReadableStreamDefaultController<Uint8Array>;
     encoder: InstanceType<typeof TextEncoder>;
     closed: boolean;
-    keepAliveTimer?: ReturnType<typeof setInterval>;
+    keepAliveTimer?: SseKeepAlive;
 }
 
 let readClassification: (transport: PerRequestHTTPServerTransport) => MessageClassification;
@@ -364,7 +365,7 @@ export class PerRequestHTTPServerTransport implements Transport {
         this._abortCleanup = undefined;
 
         if (this._sse?.keepAliveTimer !== undefined) {
-            clearInterval(this._sse.keepAliveTimer);
+            disarmSseKeepAlive(this._sse.keepAliveTimer);
         }
         if (this._sse !== undefined && !this._sse.closed) {
             this._sse.closed = true;
@@ -424,7 +425,7 @@ export class PerRequestHTTPServerTransport implements Transport {
 
     private finalizeStream(): void {
         if (this._sse?.keepAliveTimer !== undefined) {
-            clearInterval(this._sse.keepAliveTimer);
+            disarmSseKeepAlive(this._sse.keepAliveTimer);
         }
         if (this._sse !== undefined && !this._sse.closed) {
             this._sse.closed = true;

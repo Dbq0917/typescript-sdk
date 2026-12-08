@@ -22,7 +22,8 @@ import {
 import { MAX_BATCH_SIZE, readRequestBody, requestBodyTooLargeMessage, resolveMaxRequestBodySize } from './requestBody';
 import type { ScopeChallengeHandler } from './scopeChallenge';
 import { createScopeChallengeResponse, findScopeChallenge, scopeChallengeResourceMetadataUrl } from './scopeChallenge';
-import { armSseKeepAlive, DEFAULT_SSE_KEEP_ALIVE_MS } from './sseKeepAlive';
+import type { SseKeepAlive } from './sseKeepAlive';
+import { armSseKeepAlive, DEFAULT_SSE_KEEP_ALIVE_MS, disarmSseKeepAlive } from './sseKeepAlive';
 
 export type StreamId = string;
 export type EventId = string;
@@ -303,14 +304,14 @@ export class WebStandardStreamableHTTPServerTransport implements Transport {
     private startKeepAlive(
         controller: ReadableStreamDefaultController<Uint8Array>,
         encoder: InstanceType<typeof TextEncoder>
-    ): ReturnType<typeof setInterval> | undefined {
+    ): SseKeepAlive | undefined {
         if (this._closed) return undefined;
 
         const timer = armSseKeepAlive(this._keepAliveMs, () => {
             try {
                 controller.enqueue(encoder.encode(': keepalive\n\n'));
             } catch {
-                if (timer !== undefined) clearInterval(timer);
+                if (timer !== undefined) disarmSseKeepAlive(timer);
             }
         });
         return timer;
@@ -542,7 +543,7 @@ export class WebStandardStreamableHTTPServerTransport implements Transport {
         let streamController: ReadableStreamDefaultController<Uint8Array>;
         // Captured by cancel/cleanup before it is assigned after stream setup.
         // eslint-disable-next-line prefer-const
-        let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
+        let keepAliveTimer: SseKeepAlive | undefined;
 
         // Create a ReadableStream with a controller we can use to push SSE events
         const readable = new ReadableStream<Uint8Array>({
@@ -550,7 +551,7 @@ export class WebStandardStreamableHTTPServerTransport implements Transport {
                 streamController = controller;
             },
             cancel: () => {
-                if (keepAliveTimer !== undefined) clearInterval(keepAliveTimer);
+                if (keepAliveTimer !== undefined) disarmSseKeepAlive(keepAliveTimer);
                 // Stream was cancelled by client. Only drop the mapping when
                 // it still points at THIS controller — a stale cancel must not
                 // delete a successor stream registered by a later GET/resume.
@@ -577,7 +578,7 @@ export class WebStandardStreamableHTTPServerTransport implements Transport {
             controller: streamController!,
             encoder,
             cleanup: () => {
-                if (keepAliveTimer !== undefined) clearInterval(keepAliveTimer);
+                if (keepAliveTimer !== undefined) disarmSseKeepAlive(keepAliveTimer);
                 this._streamMapping.delete(this._standaloneSseStreamId);
                 try {
                     streamController!.close();
@@ -633,7 +634,7 @@ export class WebStandardStreamableHTTPServerTransport implements Transport {
             // Create a ReadableStream with controller for SSE
             const encoder = new TextEncoder();
             let streamController: ReadableStreamDefaultController<Uint8Array>;
-            let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
+            let keepAliveTimer: SseKeepAlive | undefined;
             let cancelled = false;
             // Captured by the cancel closure below before it's assigned (after
             // replayEventsAfter resolves) — must be `let`.
@@ -646,7 +647,7 @@ export class WebStandardStreamableHTTPServerTransport implements Transport {
                 },
                 cancel: () => {
                     cancelled = true;
-                    if (keepAliveTimer !== undefined) clearInterval(keepAliveTimer);
+                    if (keepAliveTimer !== undefined) disarmSseKeepAlive(keepAliveTimer);
                     // Stream was cancelled by client — drop the mapping so a
                     // subsequent reconnect with the same Last-Event-ID is not
                     // refused with 409 by the conflict check above. Only delete
@@ -690,7 +691,7 @@ export class WebStandardStreamableHTTPServerTransport implements Transport {
                 encoder,
                 replayedEventIds,
                 cleanup: () => {
-                    if (keepAliveTimer !== undefined) clearInterval(keepAliveTimer);
+                    if (keepAliveTimer !== undefined) disarmSseKeepAlive(keepAliveTimer);
                     this._streamMapping.delete(replayedStreamId!);
                     try {
                         streamController!.close();
@@ -952,14 +953,14 @@ export class WebStandardStreamableHTTPServerTransport implements Transport {
             // SSE streaming mode - use ReadableStream with controller for more reliable data pushing
             const encoder = new TextEncoder();
             let streamController: ReadableStreamDefaultController<Uint8Array>;
-            let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
+            let keepAliveTimer: SseKeepAlive | undefined;
 
             const readable = new ReadableStream<Uint8Array>({
                 start: controller => {
                     streamController = controller;
                 },
                 cancel: () => {
-                    if (keepAliveTimer !== undefined) clearInterval(keepAliveTimer);
+                    if (keepAliveTimer !== undefined) disarmSseKeepAlive(keepAliveTimer);
                     // Stream was cancelled by client. Only drop the mapping
                     // when it still points at THIS controller — a stale cancel
                     // (firing after a Last-Event-ID reconnect registered a
@@ -991,7 +992,7 @@ export class WebStandardStreamableHTTPServerTransport implements Transport {
                         controller: streamController!,
                         encoder,
                         cleanup: () => {
-                            if (keepAliveTimer !== undefined) clearInterval(keepAliveTimer);
+                            if (keepAliveTimer !== undefined) disarmSseKeepAlive(keepAliveTimer);
                             this._streamMapping.delete(streamId);
                             try {
                                 streamController!.close();

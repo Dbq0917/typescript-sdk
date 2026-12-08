@@ -34,7 +34,8 @@ import { codecForVersion, MODERN_WIRE_REVISION, SERVER_INFO_META_KEY, SUBSCRIPTI
 
 import type { ServerEventBus } from './serverEventBus';
 import { honoredSubset, listenFilterAccepts, serverEventToNotification } from './serverEventBus';
-import { armSseKeepAlive, DEFAULT_SSE_KEEP_ALIVE_MS } from './sseKeepAlive';
+import type { SseKeepAlive } from './sseKeepAlive';
+import { armSseKeepAlive, DEFAULT_SSE_KEEP_ALIVE_MS, disarmSseKeepAlive } from './sseKeepAlive';
 
 /** Default capacity guard: refuse a new subscription when this many are already open. */
 export const DEFAULT_MAX_SUBSCRIPTIONS = 1024;
@@ -151,7 +152,7 @@ export function createListenRouter(options: ListenRouterOptions): ListenRouter {
         let controller!: ReadableStreamDefaultController<Uint8Array>;
         let closed = false;
         let unsubscribe: (() => void) | undefined;
-        let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
+        let keepAliveTimer: SseKeepAlive | undefined;
         let abortCleanup: (() => void) | undefined;
 
         const writeFrame = (frame: string) => {
@@ -191,7 +192,7 @@ export function createListenRouter(options: ListenRouterOptions): ListenRouter {
             } catch (error) {
                 onerror?.(error instanceof Error ? error : new Error(String(error)));
             }
-            if (keepAliveTimer !== undefined) clearInterval(keepAliveTimer);
+            if (keepAliveTimer !== undefined) disarmSseKeepAlive(keepAliveTimer);
             abortCleanup?.();
             open.delete(teardown);
             try {
