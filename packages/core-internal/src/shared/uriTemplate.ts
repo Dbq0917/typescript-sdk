@@ -26,9 +26,25 @@ export class UriTemplate {
     }
     private readonly template: string;
     private readonly parts: Array<string | { name: string; operator: string; names: string[]; exploded: boolean }>;
+    private cachedRegExp: RegExp | undefined;
+    private cachedGroupNames: Array<{ name: string; exploded: boolean }> | undefined;
+    private literalPrefixCache: string | undefined;
 
     get variableNames(): string[] {
         return this.parts.flatMap(part => (typeof part === 'string' ? [] : part.names));
+    }
+
+    /**
+     * Literal text preceding the first template expression. Every URI matched
+     * by this template starts with this prefix; a template with no leading
+     * literal returns the empty string.
+     */
+    get literalPrefix(): string {
+        if (this.literalPrefixCache === undefined) {
+            const firstExpression = this.template.indexOf('{');
+            this.literalPrefixCache = firstExpression === -1 ? this.template : this.template.slice(0, firstExpression);
+        }
+        return this.literalPrefixCache;
     }
 
     constructor(template: string) {
@@ -254,6 +270,28 @@ export class UriTemplate {
 
     match(uri: string): Variables | null {
         UriTemplate.validateLength(uri, MAX_TEMPLATE_LENGTH, 'URI');
+        const { regex, names } = this.compiledRegExp();
+        const match = uri.match(regex);
+
+        if (!match) return null;
+
+        const result: Variables = {};
+        for (const [i, name_] of names.entries()) {
+            const { name, exploded } = name_!;
+            const value = match[i + 1]!;
+            const cleanName = name.replace('*', '');
+
+            result[cleanName] = exploded && value.includes(',') ? value.split(',') : value;
+        }
+
+        return result;
+    }
+
+    private compiledRegExp(): { regex: RegExp; names: Array<{ name: string; exploded: boolean }> } {
+        if (this.cachedRegExp && this.cachedGroupNames) {
+            return { regex: this.cachedRegExp, names: this.cachedGroupNames };
+        }
+
         let pattern = '^';
         const names: Array<{ name: string; exploded: boolean }> = [];
 
@@ -271,20 +309,8 @@ export class UriTemplate {
 
         pattern += '$';
         UriTemplate.validateLength(pattern, MAX_REGEX_LENGTH, 'Generated regex pattern');
-        const regex = new RegExp(pattern);
-        const match = uri.match(regex);
-
-        if (!match) return null;
-
-        const result: Variables = {};
-        for (const [i, name_] of names.entries()) {
-            const { name, exploded } = name_!;
-            const value = match[i + 1]!;
-            const cleanName = name.replace('*', '');
-
-            result[cleanName] = exploded && value.includes(',') ? value.split(',') : value;
-        }
-
-        return result;
+        this.cachedRegExp = new RegExp(pattern);
+        this.cachedGroupNames = names;
+        return { regex: this.cachedRegExp, names };
     }
 }

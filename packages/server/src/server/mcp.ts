@@ -53,6 +53,7 @@ import type * as z from 'zod/v4';
 import { getCompleter, isCompletable } from './completable';
 import type { ServerExtension } from './extension';
 import { installServerExtensions } from './extension';
+import { ResourceTemplateIndex } from './resourceTemplateIndex';
 import type { ScopeChallengeHandler } from './scopeChallenge';
 import { supportsScopeChallengeResolver } from './scopeChallenge';
 import type { ServerOptions } from './server';
@@ -147,6 +148,10 @@ export class McpServer {
     private _registeredResourceTemplates: {
         [name: string]: RegisteredResourceTemplate;
     } = {};
+    /** Read-side index over `_registeredResourceTemplates`, kept in lockstep on every register/update/remove. */
+    private readonly _resourceTemplateIndex = new ResourceTemplateIndex();
+    /** Templates in registration order, mirroring plain-object insertion order for list/scan paths. */
+    private readonly _resourceTemplateOrder: RegisteredResourceTemplate[] = [];
     private _registeredTools: { [name: string]: RegisteredTool } = {};
     private _registeredPrompts: { [name: string]: RegisteredPrompt } = {};
 
@@ -252,7 +257,7 @@ export class McpServer {
                     return resource.enabled ? resource.scopeChallenge?.(context) : undefined;
                 }
 
-                for (const template of Object.values(this._registeredResourceTemplates)) {
+                for (const template of this._resourceTemplateIndex.candidatesFor(uri.toString())) {
                     const variables = template.resourceTemplate.uriTemplate.match(uri.toString());
                     if (variables) {
                         return template.enabled ? template.scopeChallenge?.(context) : undefined;
@@ -532,7 +537,7 @@ export class McpServer {
         request: CompleteRequestResourceTemplate,
         ref: ResourceTemplateReference
     ): Promise<CompleteResult> {
-        const template = Object.values(this._registeredResourceTemplates).find(t => t.resourceTemplate.uriTemplate.toString() === ref.uri);
+        const template = this._resourceTemplateIndex.findByUriTemplate(ref.uri);
 
         if (!template) {
             if (this._registeredResources[ref.uri]) {
@@ -579,7 +584,7 @@ export class McpServer {
                 }));
 
             const templateResources: Resource[] = [];
-            for (const template of Object.values(this._registeredResourceTemplates)) {
+            for (const template of this._resourceTemplateOrder) {
                 if (!template.resourceTemplate.listCallback) {
                     continue;
                 }
@@ -598,8 +603,8 @@ export class McpServer {
         });
 
         this.server.setRequestHandler('resources/templates/list', async () => {
-            const resourceTemplates = Object.entries(this._registeredResourceTemplates).map(([name, template]) => ({
-                name,
+            const resourceTemplates = this._resourceTemplateOrder.map(template => ({
+                name: template._name,
                 uriTemplate: template.resourceTemplate.uriTemplate.toString(),
                 ...template.metadata
             }));
@@ -630,8 +635,9 @@ export class McpServer {
                 return attachCacheHintFallback(await resource.readCallback(uri, ctx), resource.cacheHint);
             }
 
-            // Then check templates
-            for (const template of Object.values(this._registeredResourceTemplates)) {
+            // Then check templates. The index narrows candidates by literal
+            // prefix and keeps registration order for first claim.
+            for (const template of this._resourceTemplateIndex.candidatesFor(uri.toString())) {
                 const variables = template.resourceTemplate.uriTemplate.match(uri.toString());
                 if (variables) {
                     if (!template.enabled) {
@@ -845,6 +851,7 @@ export class McpServer {
     ): RegisteredResourceTemplate {
         const registeredResourceTemplate: RegisteredResourceTemplate = {
             resourceTemplate: template,
+            _name: name,
             title,
             metadata,
             readCallback,
@@ -856,9 +863,32 @@ export class McpServer {
             update: updates => {
                 if (updates.name !== undefined && updates.name !== name) {
                     delete this._registeredResourceTemplates[name];
-                    if (updates.name) this._registeredResourceTemplates[updates.name] = registeredResourceTemplate;
+                    if (updates.name) {
+                        this._registeredResourceTemplates[updates.name] = registeredResourceTemplate;
+                        registeredResourceTemplate._name = updates.name;
+                        name = updates.name;
+                        if (!this._resourceTemplateOrder.includes(registeredResourceTemplate)) {
+                            this._resourceTemplateOrder.push(registeredResourceTemplate);
+                            this._resourceTemplateIndex.add(registeredResourceTemplate);
+                        }
+                    } else {
+                        this._resourceTemplateIndex.remove(registeredResourceTemplate);
+                        const orderIndex = this._resourceTemplateOrder.indexOf(registeredResourceTemplate);
+                        if (orderIndex !== -1) this._resourceTemplateOrder.splice(orderIndex, 1);
+                    }
                 }
-                if (updates.template !== undefined) registeredResourceTemplate.resourceTemplate = updates.template;
+                if (updates.template !== undefined) {
+                    this._resourceTemplateIndex.remove(registeredResourceTemplate);
+                    registeredResourceTemplate.resourceTemplate = updates.template;
+                    this._resourceTemplateIndex.add(registeredResourceTemplate);
+
+                    const nextTemplate = updates.template;
+                    const variableNames = nextTemplate.uriTemplate.variableNames;
+                    const hasCompleter = Array.isArray(variableNames) && variableNames.some(v => !!nextTemplate.completeCallback(v));
+                    if (hasCompleter) {
+                        this.setCompletionRequestHandler();
+                    }
+                }
                 if (updates.metadata !== undefined) registeredResourceTemplate.metadata = updates.metadata;
                 if (updates.title !== undefined) {
                     registeredResourceTemplate.title = updates.title;
@@ -873,6 +903,8 @@ export class McpServer {
             }
         };
         this._registeredResourceTemplates[name] = registeredResourceTemplate;
+        this._resourceTemplateOrder.push(registeredResourceTemplate);
+        this._resourceTemplateIndex.add(registeredResourceTemplate);
 
         // If the resource template has any completion callbacks, enable completions capability
         const variableNames = template.uriTemplate.variableNames;
@@ -1671,6 +1703,10 @@ export type ReadResourceTemplateCallback = (
 
 export type RegisteredResourceTemplate = {
     resourceTemplate: ResourceTemplate;
+    /** Current registry key; kept current by `update({ name })`. @internal */
+    _name: string;
+    /** Registration sequence number assigned by the read-side index. @internal */
+    _sequence?: number;
     title?: string;
     metadata?: ResourceMetadata;
     /** Cache hint applied to this template's `resources/read` results on the 2026-07-28 revision. */
